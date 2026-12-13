@@ -21,6 +21,30 @@ pub enum Mode {
     Obliterate,
 }
 
+/// Requested state after a firmware restore. Success alone does not confirm arrival.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PostRestoreAction {
+    /// Use the normal firmware restart.
+    #[default]
+    Reboot,
+    /// Ask a T2 Mac to expose its storage after an erase restore.
+    TargetDiskMode,
+}
+
+impl Mode {
+    fn flags(self, after: PostRestoreAction) -> Result<i32> {
+        match (self, after) {
+            (Self::Erase, PostRestoreAction::TargetDiskMode) => {
+                Ok(sys::FLAG_ERASE | sys::FLAG_T2_TARGET_DISK_MODE)
+            }
+            (_, PostRestoreAction::TargetDiskMode) => Err(Error::TargetDiskModeRequiresT2),
+            (Self::Erase, _) => Ok(sys::FLAG_ERASE),
+            (Self::Revive, _) => Ok(0),
+            (Self::Obliterate, _) => Ok(sys::FLAG_ERASE | sys::FLAG_OBLITERATE_ONLY),
+        }
+    }
+}
+
 /// Outcome of the encryption-key obliteration check for an erase restore.
 ///
 /// On Apple Silicon and T2 the media key that encrypts all user data lives in
@@ -432,11 +456,35 @@ pub fn restore(
     verbose: bool,
     progress: ProgressFn,
 ) -> Result<Obliteration> {
+    restore_with_action(
+        ipsw,
+        ecid,
+        cache_dir,
+        mode,
+        PostRestoreAction::Reboot,
+        verbose,
+        progress,
+    )
+}
+
+/// Like [`restore`], with an explicit request for the next boot. A T2 erase
+/// installs bridgeOS. Target Disk Mode requires a nonzero ECID and an erase.
+/// Callers must observe the disk separately before using it.
+pub fn restore_with_action(
+    ipsw: &Path,
+    ecid: u64,
+    cache_dir: Option<&Path>,
+    mode: Mode,
+    after: PostRestoreAction,
+    verbose: bool,
+    progress: ProgressFn,
+) -> Result<Obliteration> {
     run(
         ipsw,
         ecid,
         cache_dir,
         mode,
+        after,
         verbose,
         progress,
         RESTORE_ATTEMPTS,
@@ -454,20 +502,36 @@ pub fn restore_attempt(
     verbose: bool,
     progress: ProgressFn,
 ) -> Result<Obliteration> {
-    run(ipsw, ecid, cache_dir, mode, verbose, progress, 1)
+    run(
+        ipsw,
+        ecid,
+        cache_dir,
+        mode,
+        PostRestoreAction::Reboot,
+        verbose,
+        progress,
+        1,
+    )
 }
 
 /// Hold the restore lock and what the platform needs around a restore, then
 /// make up to `attempts` passes.
+#[allow(clippy::too_many_arguments)]
 fn run(
     ipsw: &Path,
     ecid: u64,
     cache_dir: Option<&Path>,
     mode: Mode,
+    after: PostRestoreAction,
     verbose: bool,
     progress: ProgressFn,
     attempts: u32,
 ) -> Result<Obliteration> {
+    let flags = mode.flags(after)?;
+    // The native library treats zero as an unspecified device.
+    if after == PostRestoreAction::TargetDiskMode && ecid == 0 {
+        return Err(Error::MissingEcid);
+    }
     let _guard = RESTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restoring = Restoring::begin(ecid)?;
     // Keep other restores on this host off a Mac in DFU over Debug USB, and
@@ -504,7 +568,7 @@ fn run(
 
     let mut attempt = 1;
     loop {
-        match run_once(ipsw, ecid, cache_dir, mode, verbose, progress) {
+        match run_once(ipsw, ecid, cache_dir, mode, flags, verbose, progress) {
             Ok(obliteration) => {
                 // The worker already emitted the Obliteration event (it fires on
                 // failure too); just close out the successful run.
@@ -545,6 +609,7 @@ fn run_once(
     ecid: u64,
     cache_dir: Option<&Path>,
     mode: Mode,
+    flags: i32,
     verbose: bool,
     progress: ProgressFn,
 ) -> Result<Obliteration> {
@@ -621,11 +686,6 @@ fn run_once(
                 #[allow(clippy::redundant_closure_call)]
                 let result = (|| {
                     sys::idevicerestore_set_ecid(client, ecid);
-                    let flags = match mode {
-                        Mode::Erase => sys::FLAG_ERASE,
-                        Mode::Revive => 0,
-                        Mode::Obliterate => sys::FLAG_ERASE | sys::FLAG_OBLITERATE_ONLY,
-                    };
                     sys::idevicerestore_set_flags(client, flags);
                     sys::idevicerestore_set_ipsw(client, ipsw_c.as_ptr());
                     if let Some(cache) = &cache_c {
@@ -746,6 +806,51 @@ fn run_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_disk_mode_is_per_restore() {
+        use PostRestoreAction::{Reboot, TargetDiskMode};
+        assert_eq!(
+            Mode::Erase.flags(TargetDiskMode).unwrap(),
+            sys::FLAG_ERASE | sys::FLAG_T2_TARGET_DISK_MODE
+        );
+        assert_eq!(Mode::Erase.flags(Reboot).unwrap(), sys::FLAG_ERASE);
+        assert_eq!(Mode::Revive.flags(Reboot).unwrap(), 0);
+        assert_eq!(
+            Mode::Obliterate.flags(Reboot).unwrap(),
+            sys::FLAG_ERASE | sys::FLAG_OBLITERATE_ONLY
+        );
+    }
+
+    #[test]
+    fn target_disk_mode_requires_a_full_erase_before_device_access() {
+        for mode in [Mode::Revive, Mode::Obliterate] {
+            let result = restore_with_action(
+                Path::new("unused.ipsw"),
+                1,
+                None,
+                mode,
+                PostRestoreAction::TargetDiskMode,
+                false,
+                &mut |_| panic!("restore started"),
+            );
+            assert!(matches!(result, Err(Error::TargetDiskModeRequiresT2)));
+        }
+    }
+
+    #[test]
+    fn target_disk_mode_rejects_an_unspecified_device() {
+        let result = restore_with_action(
+            Path::new("unused.ipsw"),
+            0,
+            None,
+            Mode::Erase,
+            PostRestoreAction::TargetDiskMode,
+            false,
+            &mut |_| panic!("restore started"),
+        );
+        assert!(matches!(result, Err(Error::MissingEcid)));
+    }
 
     #[test]
     fn step_names_have_fallback() {

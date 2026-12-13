@@ -89,6 +89,10 @@ compiles the patched copy.
   fails, so reconnecting doesn't load the ones after it. Uploads in recovery
   mode no longer hold the device event lock, so the drop's events are handled
   then and not taken for iBEC or the kernel booting.
+- `0016-t2-target-disk-mode.patch` — let an erase restore ask bridgeOS to
+  start an Intel Mac in Target Disk Mode. The native client checks the ECID,
+  erase flags and T2 chip before sending the request. Bit 14 is already used
+  for obliterate-only, so the new flag uses bit 15.
 
 ## libimobiledevice-glue
 

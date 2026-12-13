@@ -111,7 +111,7 @@ enum Command {
     /// shredding all data) then halts, leaving the device wiped and OS-less.
     /// Fast decommissioning wipe; run `restore` afterward to make it usable
     /// again. Macs only for now.
-    Obliterate(RestoreArgs),
+    Obliterate(ObliterateArgs),
     /// Show or manage the firmware cache.
     Cache {
         /// Delete all cached firmware.
@@ -282,6 +282,18 @@ struct RestoreArgs {
     /// Skip the erase confirmation prompt.
     #[arg(long)]
     yes: bool,
+    /// Ask a T2 Mac to enter Target Disk Mode after erasing it. Requires --ecid.
+    #[arg(long, requires = "ecid")]
+    target_disk_mode: bool,
+}
+
+#[derive(clap::Args)]
+struct ObliterateArgs {
+    #[command(flatten)]
+    firmware: FirmwareArgs,
+    /// Skip the erase confirmation prompt.
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(clap::Args)]
@@ -312,6 +324,7 @@ impl FirmwareArgs {
     fn into_opts(
         self,
         mode: restorekit::restore::Mode,
+        after: restorekit::PostRestoreAction,
         yes: bool,
         cache_dir: Option<PathBuf>,
         json: bool,
@@ -319,6 +332,7 @@ impl FirmwareArgs {
     ) -> commands::restore::Opts {
         commands::restore::Opts {
             mode,
+            after,
             ipsw: self.ipsw,
             os_version: self.os_version,
             identifier: self.identifier,
@@ -379,6 +393,11 @@ fn main() {
         } => commands::download::run(identifier, os_version, ecid, cli.cache_dir, cli.json),
         Command::Restore(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Erase,
+            if args.target_disk_mode {
+                restorekit::PostRestoreAction::TargetDiskMode
+            } else {
+                restorekit::PostRestoreAction::Reboot
+            },
             args.yes,
             cli.cache_dir,
             cli.json,
@@ -386,6 +405,7 @@ fn main() {
         )),
         Command::Revive(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Revive,
+            restorekit::PostRestoreAction::Reboot,
             false,
             cli.cache_dir,
             cli.json,
@@ -393,6 +413,7 @@ fn main() {
         )),
         Command::Obliterate(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Obliterate,
+            restorekit::PostRestoreAction::Reboot,
             args.yes,
             cli.cache_dir,
             cli.json,
@@ -452,7 +473,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ecid;
+    use super::{parse_ecid, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn target_disk_mode_is_an_explicit_t2_erase_request() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["restorekit"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(parse(&["restore", "--ecid", "12", "--target-disk-mode"]).is_ok());
+        assert!(parse(&["restore", "--target-disk-mode"]).is_err());
+        assert!(parse(&["obliterate", "--ecid", "12", "--target-disk-mode"]).is_err());
+        assert!(parse(&["revive", "--ecid", "12", "--target-disk-mode"]).is_err());
+    }
 
     #[test]
     fn parses_ecid_forms() {

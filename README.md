@@ -84,7 +84,7 @@ On windows, run `restorekit setup-driver` once if the device doesn't already hav
 Then run:
 
 ```sh
-# wipe and reinstall the latest signed macOS
+# on Apple silicon, wipe and reinstall the latest signed macOS
 sudo restorekit restore
 
 # pick one of several connected macs by ECID
@@ -110,7 +110,15 @@ sudo restorekit reboot
 restorekit -h
 ```
 
-Follow the instructions and bam! restorekit detects the mac, downloads the right firmware, and restores it to factory settings.
+On an Intel Mac with a T2 chip, `restore` erases the Mac and reinstalls bridgeOS. [Install macOS separately](https://support.apple.com/en-us/108900).
+
+To work with the empty disk from another Mac, put the T2 Mac in DFU mode and use its ECID from `restorekit list`:
+
+```sh
+sudo restorekit restore --ecid "$T2_ECID" --target-disk-mode
+```
+
+This asks bridgeOS to start the Mac in Target Disk Mode after the erase. Check that the expected Mac's disk appears on the host before using it. Firmware completion alone does not confirm that the disk is available.
 
 Most commands accept `--json` for scripting and automation. You can also pass `--os-version` or `--ipsw` to pin an OS version or restore offline.
 

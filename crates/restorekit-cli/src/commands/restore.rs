@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use indicatif::{ProgressBar, ProgressStyle};
 use restorekit::progress::Event;
-use restorekit::restore::Mode;
+use restorekit::restore::{Mode, PostRestoreAction};
 use restorekit::{firmware, restore, Device, Error, Result};
 
 use super::{download::firmware_identifier, render};
@@ -127,6 +127,7 @@ fn fmt_dur(d: Duration) -> String {
 
 pub struct Opts {
     pub mode: Mode,
+    pub after: PostRestoreAction,
     pub ipsw: Option<PathBuf>,
     pub os_version: Option<String>,
     pub identifier: Option<String>,
@@ -143,6 +144,9 @@ pub struct Opts {
 /// host can, or an iPhone or iPad in DFU or recovery), then resolve → download
 /// → restore it.
 pub fn run(opts: Opts) -> Result<()> {
+    if opts.after == PostRestoreAction::TargetDiskMode && opts.ecid.unwrap_or_default() == 0 {
+        return Err(Error::MissingEcid);
+    }
     restorekit::restore::preflight()?;
     // A device another restore is working on is left alone: putting it into
     // DFU or recovery mode again would break that restore.
@@ -164,8 +168,13 @@ pub fn run(opts: Opts) -> Result<()> {
     let ecid = device.ecid.ok_or(Error::MissingEcid)?;
     restore::ensure_free(ecid)?;
     check_mode(&device, opts.mode)?;
+    if opts.after == PostRestoreAction::TargetDiskMode
+        && (!device.is_t2() || opts.mode != Mode::Erase)
+    {
+        return Err(Error::TargetDiskModeRequiresT2);
+    }
     let ipsw = fetch_firmware(&device, &opts)?;
-    if !confirm(&device, opts.mode, opts.yes, opts.json)? {
+    if !confirm(&device, &opts)? {
         say(opts.json, "Aborted.");
         return Ok(());
     }
@@ -261,11 +270,12 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
     let mut wipe: Option<(String, String)> = None;
     let mut checkpoints: Option<(Vec<String>, Vec<String>)> = None;
     let mut timer = PhaseTimer::new();
-    let result = restore::restore(
+    let result = restore::restore_with_action(
         ipsw_path,
         ecid,
         Some(&cache),
         mode,
+        opts.after,
         opts.verbose,
         &mut |event| {
             timer.event(&event);
@@ -301,7 +311,7 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
         return match wipe_status {
             Some("confirmed") => {
                 record_restore_history(device, mode, wipe.as_ref(), checkpoints.as_ref(), true);
-                say(json, &completion_message(device, mode));
+                say(json, &completion_message(device, mode, opts.after));
                 Ok(())
             }
             _ => {
@@ -330,7 +340,7 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
                     log_tail: "device reported the encryption-key wipe FAILED".into(),
                 });
             }
-            say(json, &completion_message(device, mode));
+            say(json, &completion_message(device, mode, opts.after));
             Ok(())
         }
         Err(e) => {
@@ -454,14 +464,16 @@ fn report_wipe(json: bool, verbose: bool, failed: bool, wipe: Option<&(String, S
 /// The closing status line, tailored to what the target will actually do next.
 /// A T2 erase restore reinstalls bridgeOS only, so macOS must be recovered
 /// separately; a revive preserves the data; any other erase restores fully.
-fn completion_message(device: &Device, mode: Mode) -> String {
+fn completion_message(device: &Device, mode: Mode, after: PostRestoreAction) -> String {
     match (device.is_t2(), mode) {
+        (true, Mode::Erase) if after == PostRestoreAction::TargetDiskMode =>
+            "bridgeOS restore complete. Target Disk Mode requested. Check for the internal disk before installing macOS.".into(),
         (_, Mode::Obliterate) => format!(
             "Key obliterated. The {} is wiped with no OS — run `restorekit restore` to reinstall.",
             device.kind()
         ),
         (true, Mode::Erase) => {
-            "bridgeOS restore complete. Reinstall macOS via internet recovery (hold Cmd-R at boot)."
+            "bridgeOS restore complete. Hold Option-Command-R at startup to reinstall macOS using Internet Recovery."
                 .into()
         }
         (true, Mode::Revive) => {
@@ -483,7 +495,14 @@ fn say(json: bool, msg: &str) {
     }
 }
 
-fn confirm(device: &Device, mode: Mode, yes: bool, json: bool) -> Result<bool> {
+fn confirm(device: &Device, opts: &Opts) -> Result<bool> {
+    let Opts {
+        mode,
+        yes,
+        json,
+        after,
+        ..
+    } = *opts;
     if mode == Mode::Revive || yes {
         return Ok(true);
     }
@@ -518,9 +537,13 @@ fn confirm(device: &Device, mode: Mode, yes: bool, json: bool) -> Result<bool> {
         println!(
             "  This T2 Mac will be wiped and restored to bridgeOS only — macOS is NOT reinstalled."
         );
-        println!(
-            "  Afterward you must reinstall macOS via internet recovery (hold Cmd-R at boot)."
-        );
+        if after == PostRestoreAction::TargetDiskMode {
+            println!("  The host will request Target Disk Mode after the erase.");
+        } else {
+            println!(
+                "  Hold Option-Command-R at startup to reinstall macOS using Internet Recovery."
+            );
+        }
         println!("  To update bridgeOS without erasing, run `restorekit revive` instead.");
     }
     print!("  Type ERASE to continue: ");
