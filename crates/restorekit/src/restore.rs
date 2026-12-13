@@ -212,9 +212,8 @@ fn lowercase_first(s: &str) -> String {
 
 static RESTORE_LOCK: Mutex<()> = Mutex::new(());
 
-/// The device this process is restoring, by ECID, and the lock that tells
-/// other processes so (`None` when the lock file couldn't be had).
-static RESTORING: Mutex<Option<(u64, Option<std::fs::File>)>> = Mutex::new(None);
+/// ECID held by the native restore worker in this process.
+static RESTORING: Mutex<Option<u64>> = Mutex::new(None);
 
 fn restoring_lock(ecid: u64) -> String {
     format!("restore-{ecid:016x}")
@@ -225,7 +224,7 @@ fn restoring_lock(ecid: u64) -> String {
 /// find out before it downloads firmware, or puts the device into DFU or
 /// recovery mode, which would break the restore under way.
 pub fn ensure_free(ecid: u64) -> Result<()> {
-    let own = matches!(*RESTORING.lock().unwrap(), Some((own, _)) if own == ecid);
+    let own = *RESTORING.lock().unwrap() == Some(ecid);
     if !own && crate::lock::held(&restoring_lock(ecid)).is_some() {
         return Err(Error::RestoreInProgress(ecid));
     }
@@ -234,14 +233,16 @@ pub fn ensure_free(ecid: u64) -> Result<()> {
 
 /// Marks the device with this ECID as under restore by this process until
 /// dropped.
-struct Restoring;
+struct Restoring {
+    lock: Option<std::fs::File>,
+}
 
 impl Restoring {
     fn begin(ecid: u64) -> Result<Restoring> {
         let file =
             crate::lock::take(&restoring_lock(ecid)).map_err(|_| Error::RestoreInProgress(ecid))?;
-        *RESTORING.lock().unwrap() = Some((ecid, file));
-        Ok(Restoring)
+        *RESTORING.lock().unwrap() = Some(ecid);
+        Ok(Restoring { lock: file })
     }
 }
 
@@ -287,7 +288,7 @@ unsafe extern "C" fn progress_trampoline(step: i32, step_progress: f64, userdata
 /// dropped USB write/read mid-transfer). Non-transport failures never retry.
 /// A flaky USB-2 link can fully drop the device off the bus mid-ASR; each
 /// attempt restarts from device detection, so allow a few of them.
-const RESTORE_ATTEMPTS: u32 = 5;
+pub(crate) const RESTORE_ATTEMPTS: u32 = 5;
 
 /// Pause between attempts, giving the target time to settle back into a
 /// re-detectable state (recovery/DFU) after a failed restore. A full mid-ASR
@@ -489,6 +490,7 @@ pub fn restore_with_action(
         progress,
         RESTORE_ATTEMPTS,
     )
+    .map(|(wipe, _)| wipe)
 }
 
 /// [`restore`] without the retry: a failure is returned after one pass, for a
@@ -512,12 +514,13 @@ pub fn restore_attempt(
         progress,
         1,
     )
+    .map(|(wipe, _)| wipe)
 }
 
 /// Hold the restore lock and what the platform needs around a restore, then
 /// make up to `attempts` passes.
 #[allow(clippy::too_many_arguments)]
-fn run(
+pub(crate) fn run(
     ipsw: &Path,
     ecid: u64,
     cache_dir: Option<&Path>,
@@ -526,14 +529,14 @@ fn run(
     verbose: bool,
     progress: ProgressFn,
     attempts: u32,
-) -> Result<Obliteration> {
+) -> Result<(Obliteration, Option<std::fs::File>)> {
     let flags = mode.flags(after)?;
     // The native library treats zero as an unspecified device.
     if after == PostRestoreAction::TargetDiskMode && ecid == 0 {
         return Err(Error::MissingEcid);
     }
     let _guard = RESTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _restoring = Restoring::begin(ecid)?;
+    let mut restoring = Restoring::begin(ecid)?;
     // Keep other restores on this host off a Mac in DFU over Debug USB, and
     // this one off theirs.
     #[cfg(target_os = "macos")]
@@ -573,7 +576,9 @@ fn run(
                 // The worker already emitted the Obliteration event (it fires on
                 // failure too); just close out the successful run.
                 progress(Event::Done);
-                return Ok(obliteration);
+                // The T2 deployment keeps the ECID lock through eject. Release
+                // the process-wide native restore lock as soon as bridgeOS finishes.
+                return Ok((obliteration, restoring.lock.take()));
             }
             Err(e) if attempt < attempts && e.is_transient_restore_failure() => {
                 progress(Event::RestoreRetrying {

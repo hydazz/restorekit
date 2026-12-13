@@ -285,6 +285,14 @@ struct RestoreArgs {
     /// Ask a T2 Mac to enter Target Disk Mode after erasing it. Requires --ecid.
     #[arg(long, requires = "ecid")]
     target_disk_mode: bool,
+    /// Install a prepared macOS disk image on an erased T2 Mac (macOS hosts only).
+    #[arg(
+        long,
+        requires = "ecid",
+        conflicts_with = "target_disk_mode",
+        value_name = "PATH"
+    )]
+    macos_image: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -333,6 +341,7 @@ impl FirmwareArgs {
         commands::restore::Opts {
             mode,
             after,
+            macos_image: None,
             ipsw: self.ipsw,
             os_version: self.os_version,
             identifier: self.identifier,
@@ -391,18 +400,23 @@ fn main() {
             os_version,
             ecid,
         } => commands::download::run(identifier, os_version, ecid, cli.cache_dir, cli.json),
-        Command::Restore(args) => commands::restore::run(args.firmware.into_opts(
-            restorekit::restore::Mode::Erase,
-            if args.target_disk_mode {
+        Command::Restore(args) => {
+            let after = if args.target_disk_mode || args.macos_image.is_some() {
                 restorekit::PostRestoreAction::TargetDiskMode
             } else {
                 restorekit::PostRestoreAction::Reboot
-            },
-            args.yes,
-            cli.cache_dir,
-            cli.json,
-            cli.verbose,
-        )),
+            };
+            let mut opts = args.firmware.into_opts(
+                restorekit::Mode::Erase,
+                after,
+                args.yes,
+                cli.cache_dir,
+                cli.json,
+                cli.verbose,
+            );
+            opts.macos_image = args.macos_image;
+            commands::restore::run(opts)
+        }
         Command::Revive(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Revive,
             restorekit::PostRestoreAction::Reboot,
@@ -483,6 +497,20 @@ mod tests {
         };
         assert!(parse(&["restore", "--ecid", "12", "--target-disk-mode"]).is_ok());
         assert!(parse(&["restore", "--target-disk-mode"]).is_err());
+        assert!(parse(&["restore", "--ecid", "12", "--macos-image", "mac.dmg"]).is_ok());
+        assert!(parse(&["restore", "--macos-image", "mac.dmg"]).is_err());
+        assert!(parse(&[
+            "restore",
+            "--ecid",
+            "12",
+            "--target-disk-mode",
+            "--macos-image",
+            "mac.dmg"
+        ])
+        .is_err());
+        for op in ["revive", "obliterate"] {
+            assert!(parse(&[op, "--ecid", "12", "--macos-image", "mac.dmg"]).is_err());
+        }
         assert!(parse(&["obliterate", "--ecid", "12", "--target-disk-mode"]).is_err());
         assert!(parse(&["revive", "--ecid", "12", "--target-disk-mode"]).is_err());
     }

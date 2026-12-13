@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use indicatif::{ProgressBar, ProgressStyle};
 use restorekit::progress::Event;
 use restorekit::restore::{Mode, PostRestoreAction};
-use restorekit::{firmware, restore, Device, Error, Result};
+use restorekit::{firmware, restore, t2, Device, Error, Result};
 
 use super::{download::firmware_identifier, render};
 
@@ -128,6 +128,7 @@ fn fmt_dur(d: Duration) -> String {
 pub struct Opts {
     pub mode: Mode,
     pub after: PostRestoreAction,
+    pub macos_image: Option<PathBuf>,
     pub ipsw: Option<PathBuf>,
     pub os_version: Option<String>,
     pub identifier: Option<String>,
@@ -146,6 +147,9 @@ pub struct Opts {
 pub fn run(opts: Opts) -> Result<()> {
     if opts.after == PostRestoreAction::TargetDiskMode && opts.ecid.unwrap_or_default() == 0 {
         return Err(Error::MissingEcid);
+    }
+    if opts.macos_image.is_some() {
+        t2::preflight()?;
     }
     restorekit::restore::preflight()?;
     // A device another restore is working on is left alone: putting it into
@@ -270,30 +274,47 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
     let mut wipe: Option<(String, String)> = None;
     let mut checkpoints: Option<(Vec<String>, Vec<String>)> = None;
     let mut timer = PhaseTimer::new();
-    let result = restore::restore_with_action(
-        ipsw_path,
-        ecid,
-        Some(&cache),
-        mode,
-        opts.after,
-        opts.verbose,
-        &mut |event| {
-            timer.event(&event);
-            match &event {
-                Event::Obliteration { status, detail } => {
-                    let strong = status == "confirmed" || status == "failed";
-                    if wipe.is_none() || strong {
-                        wipe = Some((status.clone(), detail.clone()));
-                    }
+    let mut emit = |event| {
+        timer.event(&event);
+        match &event {
+            Event::Obliteration { status, detail } => {
+                let strong = status == "confirmed" || status == "failed";
+                if wipe.is_none() || strong {
+                    wipe = Some((status.clone(), detail.clone()));
                 }
-                Event::Checkpoints { json, raw } => {
-                    checkpoints = Some((json.clone(), raw.clone()));
-                }
-                _ => {}
             }
-            restore_render(&bar, event, json);
-        },
-    );
+            Event::Checkpoints { json, raw } => {
+                checkpoints = Some((json.clone(), raw.clone()));
+            }
+            _ => {}
+        }
+        restore_render(&bar, event, json);
+    };
+    let mut deployed = None;
+    let result = if let Some(image) = opts.macos_image.as_deref() {
+        let request = t2::Request {
+            ecid,
+            ipsw: ipsw_path,
+            image,
+            cache_dir: Some(&cache),
+            verbose: opts.verbose,
+        };
+        let boot = t2::boot_control(device)?;
+        t2::restore(request, &mut emit, boot).map(|outcome| {
+            deployed = Some(outcome.boot);
+            outcome.wipe
+        })
+    } else {
+        restore::restore_with_action(
+            ipsw_path,
+            ecid,
+            Some(&cache),
+            mode,
+            opts.after,
+            opts.verbose,
+            &mut emit,
+        )
+    };
     timer.finish();
     bar.finish_and_clear();
     // Show where the wall-clock went, whether the restore succeeded or not.
@@ -340,7 +361,18 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
                     log_tail: "device reported the encryption-key wipe FAILED".into(),
                 });
             }
-            say(json, &completion_message(device, mode, opts.after));
+            match deployed {
+                Some(t2::Boot::Manual) => say(
+                    json,
+                    "macOS verified and disk ejected. Restart the Mac to boot it.",
+                ),
+                Some(t2::Boot::Requested) => say(
+                    json,
+                    "macOS verified and restart requested. Check the Mac for Setup Assistant.",
+                ),
+                Some(t2::Boot::Observed) => say(json, "macOS verified and boot observed."),
+                None => say(json, &completion_message(device, mode, opts.after)),
+            }
             Ok(())
         }
         Err(e) => {
@@ -530,6 +562,11 @@ fn confirm(device: &Device, opts: &Opts) -> Result<bool> {
         println!(
             "  be left wiped and unbootable; run `restorekit restore` afterward to make it usable."
         );
+    } else if let Some(image) = &opts.macos_image {
+        println!(
+            "  Restore bridgeOS, then install macOS from {}.",
+            image.display()
+        );
     } else if device.is_t2() {
         // A T2 erase restore only reinstalls bridgeOS — unlike Apple Silicon, it
         // does not put macOS back. Make that explicit so the user isn't left with
@@ -575,6 +612,25 @@ fn restore_render(bar: &ProgressBar, event: Event, json: bool) {
                     attempt + 1
                 )
             });
+        }
+        Event::T2Deployment { stage } => {
+            use t2::Stage::*;
+            let message = match stage {
+                InspectingImage => "Checking the macOS image",
+                RestoringFirmware => "Restoring bridgeOS",
+                WaitingForDisk => "Waiting for the erased Mac in Target Disk Mode",
+                PreparingDisk => "Preparing the T2 disk",
+                Replicating => "Installing macOS",
+                Verifying => "Verifying personalization and the sealed system snapshot",
+                Ejecting => "Ejecting the T2 disk",
+                ReadyToBoot => "Ready to boot",
+                BootRequested => "Restart requested",
+                BootObserved => "Boot observed",
+            };
+            bar.suspend(|| println!("{message}"));
+        }
+        Event::LogLine { line, level } if level == 1 && line.starts_with("asr ") => {
+            bar.suspend(|| eprintln!("{line}"))
         }
         Event::Done => bar.set_position(100),
         _ => {}

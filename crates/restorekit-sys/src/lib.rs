@@ -542,3 +542,24 @@ mod tests {
         assert!(lengths.lock().unwrap().contains(&(100_000 + " end".len())));
     }
 }
+
+/// Check the host's volume personalization support (`None`) or a mounted
+/// System and Preboot pair. Returns `None` if the framework is unavailable.
+#[cfg(target_os = "macos")]
+pub fn volume_personalized(paths: Option<(&std::ffi::CStr, &std::ffi::CStr)>) -> Option<bool> {
+    unsafe extern "C" {
+        fn rk_personalized(
+            system: *const std::ffi::c_char,
+            preboot: *const std::ffi::c_char,
+        ) -> c_int;
+    }
+    let (system, preboot) = paths.map_or((std::ptr::null(), std::ptr::null()), |(s, p)| {
+        (s.as_ptr(), p.as_ptr())
+    });
+    // Both paths are NUL-terminated and borrowed only for this call, or both null.
+    match unsafe { rk_personalized(system, preboot) } {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}

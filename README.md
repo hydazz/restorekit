@@ -1,13 +1,13 @@
 # restorekit
 
-**Wipe, revive, and restore T2 and Apple Silicon macs (plus iPhones and iPads) from macOS, linux, or windows. No apple tools required.**
+**Wipe, revive, and restore T2 and Apple Silicon macs (plus iPhones and iPads) from macOS, linux, or windows. No Apple tools required for firmware restores.**
 
 [![CI](https://github.com/fcjr/restorekit/actions/workflows/ci.yml/badge.svg)](https://github.com/fcjr/restorekit/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/restorekit-cli.svg)](https://crates.io/crates/restorekit-cli)
 [![docs.rs](https://img.shields.io/docsrs/restorekit)](https://docs.rs/restorekit)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`restorekit` is a standalone desktop app, CLI, and rust library for restoring T2 and Apple Silicon macs over USB from macOS, linux, or windows. Everything runs on a self-contained cross-platform stack built with rust, [libirecovery](https://github.com/libimobiledevice/libirecovery), and [idevicerestore](https://github.com/libimobiledevice/idevicerestore), so you don't need Apple Configurator, iTunes, Finder, or a second mac.
+`restorekit` is a standalone desktop app, CLI, and rust library for restoring T2 and Apple Silicon macs over USB from macOS, linux, or windows. Firmware restores run on a self-contained cross-platform stack built with rust, [libirecovery](https://github.com/libimobiledevice/libirecovery), and [idevicerestore](https://github.com/libimobiledevice/idevicerestore), so you don't need Apple Configurator, iTunes, Finder, or a second mac.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/landing/src/assets/app-restore-dark.png">
@@ -110,15 +110,19 @@ sudo restorekit reboot
 restorekit -h
 ```
 
-On an Intel Mac with a T2 chip, `restore` erases the Mac and reinstalls bridgeOS. [Install macOS separately](https://support.apple.com/en-us/108900).
+On an Intel Mac with a T2 chip, the default `restore` erases the Mac and reinstalls bridgeOS. [Install macOS separately](https://support.apple.com/en-us/108900) or supply a prepared image on a macOS host.
 
-To work with the empty disk from another Mac, put the T2 Mac in DFU mode and use its ECID from `restorekit list`:
+To install macOS over USB, connect a T2 Mac in DFU mode with a SuperSpeed data cable and get its ECID from `restorekit list`. This command **erases the selected Mac**.
 
 ```sh
-sudo restorekit restore --ecid "$T2_ECID" --target-disk-mode
+sudo restorekit restore --ecid "$T2_ECID" --macos-image /path/to/Mac.sparsebundle
 ```
 
-This asks bridgeOS to start the Mac in Target Disk Mode after the erase. Check that the expected Mac's disk appears on the host before using it. Firmware completion alone does not confirm that the disk is available.
+Use a trusted GUID disk image of an unconfigured Mac with one APFS System/Data group, a single sealed system snapshot, Preboot and Recovery. An installer app or a bridgeOS IPSW alone cannot supply this image. Allow the host access to Apple for personalization. The host needs root privileges and permission to access the disks.
+
+RestoreKit waits for the same ECID in USB Target Disk Mode, checks that its disk is empty and runs Apple's Software Restore (ASR). It verifies the destination's boot manifest, personalization, blessed snapshot and seal before ejecting. Keep the cable connected. With a recognized direct DFU port or compatible dongle, RestoreKit requests a restart. Otherwise restart the Mac when prompted. Confirm startup on the Mac. A restart request cannot confirm Setup Assistant.
+
+For disk work without installing macOS, use `sudo restorekit restore --ecid "$T2_ECID" --target-disk-mode`. This requests Target Disk Mode after the erase. Check that the expected disk appears before using it.
 
 Most commands accept `--json` for scripting and automation. You can also pass `--os-version` or `--ipsw` to pin an OS version or restore offline.
 

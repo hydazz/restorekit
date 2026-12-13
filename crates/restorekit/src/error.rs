@@ -3,6 +3,9 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("T2 macOS restore failed: {0}")]
+    T2(String),
+
     #[error("Target Disk Mode requires an erase restore of an Intel Mac with a T2 chip")]
     TargetDiskModeRequiresT2,
 
