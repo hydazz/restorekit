@@ -15,7 +15,7 @@
 //! for the restore itself (`restorekit-sys/patches/libirecovery`).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
@@ -77,9 +77,23 @@ const ARRIVAL_GRACE: Duration = Duration::from_secs(3);
 /// add the time Windows recorded this arrival.
 type Arrival = (nusb::DeviceId, u64);
 
-/// When each KIS device was first seen, and what it last answered: its identity,
-/// or that it isn't in DFU.
-type Seen = HashMap<Arrival, (Instant, Option<Read>)>;
+/// A read in flight keeps its own entry. Once forget_absent removes it,
+/// a late reply cannot reach a new device that reuses the same address.
+type Seen<K = Arrival> = HashMap<K, Arc<Observation>>;
+
+struct Observation {
+    first_seen: Instant,
+    last: Mutex<Option<Read>>,
+}
+
+impl Default for Observation {
+    fn default() -> Self {
+        Self {
+            first_seen: Instant::now(),
+            last: Mutex::new(None),
+        }
+    }
+}
 
 /// `None` when Windows won't say when the device arrived: its identity then
 /// isn't cached, rather than risk handing it to the next Mac at that port.
@@ -140,30 +154,30 @@ pub(crate) fn forget_absent(present: &[nusb::DeviceId]) {
 /// the next call, so a device that finishes coming up (or a daemon that
 /// finishes attaching) isn't stuck with its first answer.
 pub(crate) fn identify(info: &nusb::DeviceInfo) -> Read {
-    let seen = seen();
-    let arrival = arrival(info);
-    let (first_seen, last) = match arrival {
-        Some(arrival) => {
-            let mut seen = seen.lock().unwrap();
-            let entry = seen.entry(arrival).or_insert((Instant::now(), None));
-            if let Some(Read::Serial(serial)) = &entry.1 {
-                return Read::Serial(serial.clone());
-            }
-            (entry.0, entry.1.clone())
-        }
-        None => (Instant::now(), None),
-    };
+    cached(seen(), arrival(info), || read(info))
+}
+
+fn cached<K: Eq + std::hash::Hash>(
+    seen: &Mutex<Seen<K>>,
+    arrival: Option<K>,
+    mut probe: impl FnMut() -> Read,
+) -> Read {
+    let entry = arrival
+        .map(|key| seen.lock().unwrap().entry(key).or_default().clone())
+        .unwrap_or_default();
+    let last = entry.last.lock().unwrap().clone();
+    if let Some(serial @ Read::Serial(_)) = last {
+        return serial;
+    }
     let read = loop {
-        let read = settle(read(info), last.as_ref());
-        if read != Read::Failed || first_seen.elapsed() >= ARRIVAL_GRACE {
+        let read = settle(probe(), last.as_ref());
+        if read != Read::Failed || entry.first_seen.elapsed() >= ARRIVAL_GRACE {
             break read;
         }
         std::thread::sleep(Duration::from_millis(250));
     };
-    if let (Read::Serial(_) | Read::NotInDfu, Some(arrival)) = (&read, arrival) {
-        seen.lock()
-            .unwrap()
-            .insert(arrival, (first_seen, Some(read.clone())));
+    if read != Read::Failed {
+        *entry.last.lock().unwrap() = Some(read.clone());
     }
     read
 }
@@ -1002,6 +1016,38 @@ mod tests {
         ];
         assert_eq!(classify(&reply), Read::NotInDfu);
         assert_eq!(classify(&[0u8; HEADER_LEN + INFO_LEN + 8]), Read::Failed);
+    }
+
+    #[test]
+    fn a_late_read_cannot_restore_a_forgotten_identity() {
+        let seen = Mutex::new(Seen::new());
+        let old = Read::Serial("old".into());
+        let new = Read::Serial("new".into());
+
+        let result = cached(&seen, Some(1), || {
+            seen.lock().unwrap().remove(&1);
+            old.clone()
+        });
+
+        // The original caller still gets its own reply.
+        assert_eq!(result, old);
+        assert_eq!(cached(&seen, Some(1), || new.clone()), new);
+    }
+
+    #[test]
+    fn a_late_read_cannot_replace_a_new_identity_at_the_same_address() {
+        let seen = Mutex::new(Seen::new());
+        let old = Read::Serial("old".into());
+        let new = Read::Serial("new".into());
+
+        let result = cached(&seen, Some(1), || {
+            seen.lock().unwrap().remove(&1);
+            assert_eq!(cached(&seen, Some(1), || new.clone()), new);
+            old.clone()
+        });
+
+        assert_eq!(result, old);
+        assert_eq!(cached(&seen, Some(1), || panic!("already cached")), new);
     }
 
     #[test]
