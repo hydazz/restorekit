@@ -95,6 +95,12 @@ compiles the patched copy.
   booting. If the Mac disconnected, reopen the same ECID in the same mode
   with the same ApNonce and check that iBoot is still at stage 1. The upload
   survives a USB reset. Send `go` only once, even if its reply is lost.
+- `0017-report-interrupted-firmware-command.patch` — if a Mac at boot stage 2
+  vanishes during a `firmware` command, libirecovery can report either
+  no device or an unknown error (a reset during the control transfer).
+  Require removal of its ECID and return in the same mode with the same
+  ApNonce and boot stage. The command may have run. End the attempt and
+  let a caller with DFU control start the Mac over.
 
 ## libimobiledevice-glue
 
