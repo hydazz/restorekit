@@ -314,6 +314,18 @@ fn failure_log_tail(tail: String, log: &str) -> String {
 }
 
 impl Error {
+    /// Whether the last attempt lost the device during the initial handoff,
+    /// before the host tried to send `StartRestore`. Even a failed send can
+    /// reach the device.
+    ///
+    /// Use with [`restore_attempt`] to retry only the handoff. [`restore`]
+    /// can already have retried an interrupted installation. A Mac
+    /// interrupted during a firmware command reports
+    /// [`Error::needs_fresh_dfu`] instead.
+    pub fn is_transient_handoff_failure(&self) -> bool {
+        matches!(self, Self::HandoffInterrupted { .. })
+    }
+
     /// Whether another attempt can recover from this failed restore: the
     /// device connection dropped mid-transfer rather than the restore itself
     /// failing (bad firmware, TSS rejection, ...). Decided from the error
@@ -321,33 +333,11 @@ impl Error {
     ///
     /// False for [`Error::FirmwareInterrupted`]: see [`Error::needs_fresh_dfu`].
     pub fn is_transient_restore_failure(&self) -> bool {
-        const MARKERS: &[&str] = &[
-            // libimobiledevice property-list-service short write (e.g. -256).
-            "Failed to send data",
-            // restored read side dropped.
-            "Could not read data",
-            "Unable to receive message from FDR",
-            "usb_bulk_transfer",
-            // The target dropped off USB during the DFU→recovery reboot while the
-            // stage-1 (iBEC/RestoreDCP) components were going over — almost always
-            // recovers on another attempt once the device settles.
-            "Unable to place device into recovery mode from DFU mode",
-            "Unable to send iBoot stage 1 components",
-        ];
-        let Error::RestoreFailed { log_tail, .. } = self else {
-            return false;
-        };
-        // A previous upload can have recovered. Its diagnostics don't make
-        // a later iBoot command safe to send again.
-        if log_tail.contains("Unable to execute ")
-            && log_tail.contains("Unable to send components supposed to be loaded by iBoot")
-        {
-            return false;
+        match self {
+            Self::HandoffInterrupted { .. } => true,
+            Self::RestoreFailed { log_tail, .. } => transient_transfer(log_tail),
+            _ => false,
         }
-        MARKERS
-            .iter()
-            .chain(TRANSPORT_MARKERS)
-            .any(|m| log_tail.contains(m))
     }
 
     /// Whether another attempt can only start once the Mac is back in DFU
@@ -356,6 +346,33 @@ impl Error {
     pub fn needs_fresh_dfu(&self) -> bool {
         matches!(self, Error::FirmwareInterrupted { .. })
     }
+}
+
+fn transient_transfer(log_tail: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        // libimobiledevice property-list-service short write (e.g. -256).
+        "Failed to send data",
+        // restored read side dropped.
+        "Could not read data",
+        "Unable to receive message from FDR",
+        "usb_bulk_transfer",
+        // The target dropped off USB during the DFU→recovery reboot while the
+        // stage-1 (iBEC/RestoreDCP) components were going over — almost always
+        // recovers on another attempt once the device settles.
+        "Unable to place device into recovery mode from DFU mode",
+        "Unable to send iBoot stage 1 components",
+    ];
+    // A previous upload can have recovered. Its diagnostics don't make
+    // a later iBoot command safe to send again.
+    if log_tail.contains("Unable to execute ")
+        && log_tail.contains("Unable to send components supposed to be loaded by iBoot")
+    {
+        return false;
+    }
+    MARKERS
+        .iter()
+        .chain(TRANSPORT_MARKERS)
+        .any(|m| log_tail.contains(m))
 }
 
 /// Appended to a restore that failed loading iBoot's stage-1 firmware even
@@ -367,18 +384,17 @@ That's usually a flat battery: plug the target into a charger on one of its othe
 give it a few minutes, then try again. If it still fails at the same spot, try a different cable.";
 
 /// Add [`LOW_POWER_HINT`] to a final failure that died in the stage-1 sends.
-fn with_failure_hint(err: Error) -> Error {
-    match err {
-        Error::RestoreFailed { status, log_tail }
+fn with_failure_hint(mut err: Error) -> Error {
+    match &mut err {
+        Error::HandoffInterrupted { log_tail, .. } | Error::RestoreFailed { log_tail, .. }
             if log_tail.contains("Unable to send iBoot stage 1 components") =>
         {
-            Error::RestoreFailed {
-                status,
-                log_tail: format!("{log_tail}\n\n{LOW_POWER_HINT}"),
-            }
+            log_tail.push_str("\n\n");
+            log_tail.push_str(LOW_POWER_HINT);
         }
-        e => e,
+        _ => {}
     }
+    err
 }
 
 /// Decide who serves restore mode on Windows before the restore starts, so a
@@ -481,7 +497,8 @@ pub fn restore(
 
 /// [`restore`] without the retry: a failure is returned after one pass, for a
 /// caller that supervises its own restore processes and decides what a
-/// failure means.
+/// failure means. Use [`Error::is_transient_handoff_failure`] to limit retries
+/// to interruptions before the host tries to send `StartRestore`.
 pub fn restore_attempt(
     ipsw: &Path,
     ecid: u64,
@@ -566,12 +583,25 @@ fn run(
 
 /// Why a pass failed: the failure the device reported, if any, or else
 /// idevicerestore's own error.
-fn failure(rc: i32, device: Option<DeviceStatus>, interrupted: bool, log_tail: String) -> Error {
+fn failure(
+    rc: i32,
+    device: Option<DeviceStatus>,
+    interrupted: bool,
+    start_attempted: bool,
+    log_tail: String,
+) -> Error {
     match device {
         Some(status) if status != DeviceStatus(0) => {
             Error::DeviceReportedFailure { status, log_tail }
         }
         None if interrupted => Error::FirmwareInterrupted { log_tail },
+        // Both the DFU/recovery handoff and a failed filesystem send can return -2.
+        None if !start_attempted && rc == -2 && transient_transfer(&log_tail) => {
+            Error::HandoffInterrupted {
+                status: rc,
+                log_tail,
+            }
+        }
         _ => Error::RestoreFailed {
             status: rc,
             log_tail,
@@ -761,7 +791,9 @@ fn run_once(
                             == 0)
                             .then_some(DeviceStatus(status));
                         let interrupted = sys::idevicerestore_firmware_interrupted(client) != 0;
-                        Err(failure(rc, device, interrupted, log_tail))
+                        let start_attempted =
+                            sys::idevicerestore_start_restore_attempted(client) != 0;
+                        Err(failure(rc, device, interrupted, start_attempted, log_tail))
                     }
                 })();
 
@@ -878,31 +910,83 @@ mod tests {
              Unable to place device into restore mode"
                 .to_owned()
         };
-        let lost_reply = failure(-2, None, false, tail());
+        let lost_reply = failure(-2, None, false, false, tail());
         assert!(!lost_reply.is_transient_restore_failure());
-        let earlier_drop = failure(-2, None, false, format!("usb_bulk_transfer\n{}", tail()));
+        let earlier_drop = failure(
+            -2,
+            None,
+            false,
+            false,
+            format!("usb_bulk_transfer\n{}", tail()),
+        );
         assert!(!earlier_drop.is_transient_restore_failure());
-        let interrupted = failure(-2, None, true, tail());
+        let interrupted = failure(-2, None, true, false, tail());
         assert!(interrupted.needs_fresh_dfu());
         assert!(!interrupted.is_transient_restore_failure());
+        assert!(!interrupted.is_transient_handoff_failure());
         assert!(interrupted.to_string().contains("DFU mode"));
-        let rejected = failure(-2, Some(DeviceStatus(6)), true, tail());
+        let rejected = failure(-2, Some(DeviceStatus(6)), true, false, tail());
         assert!(matches!(rejected, Error::DeviceReportedFailure { .. }));
         assert!(!rejected.is_transient_restore_failure());
         assert!(!rejected.needs_fresh_dfu());
     }
 
     #[test]
+    fn only_a_transient_handoff_before_start_restore_allows_a_fresh_attempt() {
+        let dfu = "Unable to place device into recovery mode from DFU mode";
+        for tail in [
+            dfu,
+            "usb_bulk_transfer\nUnable to send iBEC",
+            "Failed to send data\nUnable to place device into restore mode",
+        ] {
+            let early = failure(-2, None, false, false, tail.into());
+            assert!(early.is_transient_handoff_failure(), "{tail}");
+            assert!(early.is_transient_restore_failure(), "{tail}");
+        }
+
+        for (rc, tail) in [
+            (-2, dfu), // Even an earlier handoff diagnostic cannot override the send.
+            (-2, "Unable to send data to ASR\nUnable to send filesystem"),
+            (-1, "Failed to send data (-3)\nUnable to start the restore process"),
+            (-1, "_restore_send_file_data: Failed to send data (-3)\nUnable to send component Cryptex1,SystemOS after 3 attempts"),
+            (-11, "Could not read data (-256). Aborting."),
+        ] {
+            let late = failure(rc, None, false, true, tail.into());
+            assert!(late.is_transient_restore_failure(), "{tail}");
+            assert!(!late.is_transient_handoff_failure(), "{tail}");
+        }
+
+        assert!(
+            !failure(-2, None, false, false, "Unable to send APTicket".into())
+                .is_transient_handoff_failure()
+        );
+        assert!(
+            !failure(-2, Some(DeviceStatus(6)), false, false, dfu.into())
+                .is_transient_handoff_failure()
+        );
+        assert!(
+            !failure(-2, Some(DeviceStatus(0)), false, false, dfu.into())
+                .is_transient_handoff_failure()
+        );
+        // Errors constructed without native evidence don't authorize a handoff retry.
+        assert!(!Error::RestoreFailed {
+            status: -2,
+            log_tail: dfu.into()
+        }
+        .is_transient_handoff_failure());
+    }
+
+    #[test]
     fn a_failure_the_device_reports_is_not_retried() {
         let tail = || "Could not read data (-2). Aborting.".to_string();
-        let reported = failure(-11, Some(DeviceStatus(6)), false, tail());
+        let reported = failure(-11, Some(DeviceStatus(6)), false, true, tail());
         assert!(reported.to_string().contains("Disk Failure (6)"));
         assert!(!reported.is_transient_restore_failure());
         // The connection dropped before the device reported anything.
-        assert!(failure(-11, None, false, tail()).is_transient_restore_failure());
+        assert!(failure(-11, None, false, true, tail()).is_transient_restore_failure());
         // The device finished, then a request on the host failed.
         assert!(matches!(
-            failure(-14, Some(DeviceStatus(0)), false, tail()),
+            failure(-14, Some(DeviceStatus(0)), false, true, tail()),
             Error::RestoreFailed { status: -14, .. }
         ));
     }
@@ -969,16 +1053,18 @@ mod tests {
     #[test]
     fn stage1_failure_gets_power_hint() {
         // The tail from #28: the target drops off USB during RestoreDCP.
-        let stage1 = Error::RestoreFailed {
-            status: -1,
-            log_tail: "Unable to send RestoreDCP component: Unknown error\n\
+        let stage1 = with_failure_hint(failure(
+            -2,
+            None,
+            false,
+            false,
+            "Unable to send RestoreDCP component: Unknown error\n\
                        Unable to send iBoot stage 1 components to device\n\
                        Unable to place device into recovery mode from DFU mode"
                 .into(),
-        };
-        assert!(with_failure_hint(stage1)
-            .to_string()
-            .contains("flat battery"));
+        ));
+        assert!(stage1.is_transient_handoff_failure());
+        assert!(stage1.to_string().contains("flat battery"));
 
         let other = Error::RestoreFailed {
             status: -1,

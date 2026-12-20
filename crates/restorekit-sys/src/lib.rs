@@ -158,6 +158,9 @@ extern "C" {
     /// Nonzero when a Mac disappeared during a firmware command and the
     /// same stage-2 iBoot returned. A retry must first return the Mac to DFU.
     pub fn idevicerestore_firmware_interrupted(client: *mut idevicerestore_client_t) -> c_int;
+    /// 1 if the last attempt tried to send StartRestore, even on a send
+    /// error, 0 if it didn't, or -1 for a null client.
+    pub fn idevicerestore_start_restore_attempted(client: *mut idevicerestore_client_t) -> c_int;
     /// Name of a device operation code ("Unknown operation" when there's none).
     pub fn restore_progress_string(operation: u32) -> *const c_char;
     /// The status in the last status message the restore OS sent during

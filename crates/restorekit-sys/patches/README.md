@@ -109,6 +109,10 @@ compiles the patched copy.
   and boot stage. The command may have run, so never send it again in that
   session. End the attempt with `idevicerestore_firmware_interrupted` set
   and let a caller with DFU control start the Mac over.
+- `0018-report-start-restore-attempt.patch` — record whether the client tried
+  to send `StartRestore`. The send itself can fail after the device received
+  the request. Neither the return code nor the absence of a final status
+  distinguishes that case from an interrupted handoff.
 
 ## libimobiledevice-glue
 

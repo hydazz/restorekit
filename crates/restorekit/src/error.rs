@@ -158,6 +158,10 @@ pub enum Error {
     )]
     FirmwareInterrupted { log_tail: String },
 
+    /// A transient device handoff failure before the host tried to send StartRestore.
+    #[error("restore failed (exit {status}); last output:\n{log_tail}")]
+    HandoffInterrupted { status: i32, log_tail: String },
+
     #[error("restore failed (exit {status}); last output:\n{log_tail}")]
     RestoreFailed { status: i32, log_tail: String },
 
