@@ -138,6 +138,9 @@ pub enum Error {
     #[error("couldn't boot the device out of recovery mode: {0}")]
     RecoveryExit(String),
 
+    #[error("invalid lockdown property list: {0}")]
+    LockdownValue(String),
+
     #[error("lockdown error {code}: {message}")]
     Lockdown { code: i32, message: String },
 

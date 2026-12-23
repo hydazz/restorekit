@@ -522,6 +522,47 @@ impl<'a> PairedSession<'a> {
         }
     }
 
+    /// Read a lockdown value, or the whole domain if the key is omitted.
+    pub fn get_value(&self, domain: Option<&CStr>, key: Option<&CStr>) -> Result<plist::Value> {
+        let mut node = Plist(ptr::null_mut());
+        check(unsafe {
+            sys::lockdownd_get_value(
+                self.lockdown,
+                domain.map_or(ptr::null(), CStr::as_ptr),
+                key.map_or(ptr::null(), CStr::as_ptr),
+                &mut node.0,
+            )
+        })?;
+        node.to_value()
+    }
+
+    /// Set a value in the given domain, or the global domain if omitted.
+    pub fn set_value(&self, domain: Option<&CStr>, key: &CStr, value: &plist::Value) -> Result<()> {
+        let node = Plist::from_value(value)?;
+        // The request dictionary consumes the node even on a failed send.
+        let node = std::mem::ManuallyDrop::new(node);
+        check(unsafe {
+            sys::lockdownd_set_value(
+                self.lockdown,
+                domain.map_or(ptr::null(), CStr::as_ptr),
+                key.as_ptr(),
+                node.0,
+            )
+        })
+    }
+
+    /// Start a device service. The descriptor is valid only during this session.
+    pub fn start_service(&self, name: &CStr) -> Result<ServiceDescriptor<'_>> {
+        let mut descriptor = ptr::null_mut();
+        check(unsafe {
+            sys::lockdownd_start_service(self.lockdown, name.as_ptr(), &mut descriptor)
+        })?;
+        Ok(ServiceDescriptor {
+            descriptor,
+            _session: PhantomData,
+        })
+    }
+
     /// The device's libimobiledevice `idevice_t`.
     pub fn idevice_ptr(&self) -> *mut c_void {
         self.device.cast()
@@ -530,6 +571,25 @@ impl<'a> PairedSession<'a> {
     /// The session's libimobiledevice `lockdownd_client_t`.
     pub fn lockdown_ptr(&self) -> *mut c_void {
         self.lockdown.cast()
+    }
+}
+
+/// A service descriptor owned by the caller and tied to the paired session.
+pub struct ServiceDescriptor<'a> {
+    descriptor: *mut c_void,
+    _session: PhantomData<&'a PairedSession<'a>>,
+}
+
+impl ServiceDescriptor<'_> {
+    /// Borrow the libimobiledevice descriptor to construct a service client.
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.descriptor
+    }
+}
+
+impl Drop for ServiceDescriptor<'_> {
+    fn drop(&mut self) {
+        unsafe { sys::lockdownd_service_descriptor_free(self.descriptor) };
     }
 }
 
@@ -842,6 +902,40 @@ impl Drop for Lockdown<'_> {
 struct Plist(sys::plist_t);
 
 impl Plist {
+    fn from_value(value: &plist::Value) -> Result<Self> {
+        let mut bytes = Vec::new();
+        value
+            .to_writer_binary(&mut bytes)
+            .map_err(|e| Error::LockdownValue(e.to_string()))?;
+        let size = u32::try_from(bytes.len())
+            .map_err(|_| Error::LockdownValue("value too large".into()))?;
+        let mut node = Self(ptr::null_mut());
+        let status = unsafe {
+            sys::plist_from_memory(bytes.as_ptr().cast(), size, &mut node.0, ptr::null_mut())
+        };
+        if status != 0 || node.0.is_null() {
+            return Err(Error::LockdownValue(
+                "libplist could not read the value".into(),
+            ));
+        }
+        Ok(node)
+    }
+
+    fn to_value(&self) -> Result<plist::Value> {
+        let mut data = ptr::null_mut();
+        let mut len = 0;
+        if self.0.is_null()
+            || unsafe { sys::plist_to_bin(self.0, &mut data, &mut len) } != 0
+            || data.is_null()
+        {
+            return Err(Error::LockdownValue("missing or unreadable value".into()));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+        let value = plist::Value::from_reader(std::io::Cursor::new(bytes));
+        unsafe { sys::plist_mem_free(data.cast()) };
+        value.map_err(|e| Error::LockdownValue(e.to_string()))
+    }
+
     /// The data at this path of dictionary keys.
     fn data(&self, path: &[&CStr]) -> Option<Vec<u8>> {
         let mut node = self.0;
@@ -885,6 +979,25 @@ fn check(code: c_int) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_values_cross_libplist_without_losing_types() {
+        use plist::Value;
+        let mut dict = plist::Dictionary::new();
+        dict.insert("Flag".into(), Value::Boolean(true));
+        dict.insert("Names".into(), Value::Array(vec!["français".into()]));
+        for value in [
+            Value::Dictionary(dict),
+            "en_AU".into(),
+            Value::Boolean(false),
+        ] {
+            assert_eq!(
+                Plist::from_value(&value).unwrap().to_value().unwrap(),
+                value
+            );
+        }
+        assert!(Plist(ptr::null_mut()).to_value().is_err());
+    }
 
     fn mobile(serial: &str, ecid: Option<u64>) -> device::Device {
         let mut d = device::tests::dev(UsbMode::Mobile, 1);
