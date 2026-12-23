@@ -66,6 +66,61 @@ impl Obliteration {
     }
 }
 
+impl serde::Serialize for Obliteration {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut verdict = serializer.serialize_struct("Obliteration", 2)?;
+        verdict.serialize_field("status", self.status())?;
+        verdict.serialize_field("detail", self.evidence().unwrap_or_default())?;
+        verdict.end()
+    }
+}
+
+/// The stage where a request for signing data failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningFailure {
+    /// The device nonce needed to construct the request could not be read.
+    Nonce,
+    /// The TSS request failed. The log alone cannot distinguish refusal from transport failure.
+    Request,
+}
+
+impl SigningFailure {
+    // These markers are below warning level, so they don't reach the error tail.
+    fn observe(last: &mut Option<Self>, line: &str) {
+        match line {
+            "Unable to get nonce from device" => *last = Some(Self::Nonce),
+            "ERROR: Unable to send TSS request" => *last = Some(Self::Request),
+            "Received SHSH blobs" => *last = None,
+            _ => {}
+        }
+    }
+
+    fn classify(self, error: Error) -> Error {
+        let Error::RestoreFailed { status, log_tail } = error else {
+            return error;
+        };
+        // A nonce read can fail harmlessly on older firmware.
+        if log_tail
+            .strip_suffix("Unable to get SHSH blobs for this device")
+            .is_some_and(|before| {
+                self == Self::Request
+                    || before.ends_with("Unable to add img4 tags to TSS request\n")
+            })
+        {
+            return Error::SigningFailed {
+                reason: self,
+                status,
+                log_tail,
+            };
+        }
+        Error::RestoreFailed { status, log_tail }
+    }
+}
+
 /// The final status the restore OS sends. 0 means the restore finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceStatus(pub u64);
@@ -732,10 +787,7 @@ fn run_once(
                     // that the key is gone regardless. Skip the noise event for a
                     // revive, which never obliterates.
                     if !matches!(obliteration, Obliteration::NotApplicable) {
-                        let _ = tx.send(Event::Obliteration {
-                            status: obliteration.status().to_string(),
-                            detail: obliteration.evidence().unwrap_or_default().to_string(),
-                        });
+                        let _ = tx.send(Event::Obliteration(obliteration.clone()));
                     }
                     // Hand off the full checkpoint messages (device self-reported;
                     // not Apple-signed) for the history record, on success or
@@ -776,21 +828,75 @@ fn run_once(
 
     // Pump progress events on the calling thread until the worker drops its
     // sender (i.e. the restore has finished).
+    let mut signing = None;
     for event in rx {
+        if let Event::LogLine { line, .. } = &event {
+            SigningFailure::observe(&mut signing, line);
+        }
         progress(event);
     }
 
-    worker.join().unwrap_or_else(|_| {
+    let result = worker.join().unwrap_or_else(|_| {
         Err(Error::RestoreFailed {
             status: -1,
             log_tail: "restore thread panicked".into(),
         })
-    })
+    });
+    match signing {
+        Some(reason) => result.map_err(|err| reason.classify(err)),
+        None => result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn erase_progress_retains_the_json_event_fields() {
+        for verdict in [
+            Obliteration::Unconfirmed,
+            Obliteration::Failed {
+                evidence: "line".into(),
+            },
+        ] {
+            let expected = serde_json::json!({"event":"obliteration", "status": verdict.status(), "detail":verdict.evidence().unwrap_or_default()});
+            assert_eq!(
+                serde_json::to_value(Event::Obliteration(verdict)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn signing_needs_the_failing_request_and_its_terminal_error() {
+        const NONCE: &str = "Unable to get nonce from device";
+        const REQUEST: &str = "ERROR: Unable to send TSS request";
+        const SHSH: &str = "Unable to get SHSH blobs for this device";
+        let lost = format!("Unable to add img4 tags to TSS request\n{SHSH}");
+        let classify = |lines: &[&str], tail: &str| {
+            let mut signing = None;
+            for line in lines {
+                SigningFailure::observe(&mut signing, line);
+            }
+            let error = Error::RestoreFailed {
+                status: -1,
+                log_tail: tail.into(),
+            };
+            match signing?.classify(error) {
+                Error::SigningFailed { reason, .. } => Some(reason),
+                _ => None,
+            }
+        };
+        assert_eq!(classify(&[NONCE], &lost), Some(SigningFailure::Nonce));
+        assert_eq!(
+            classify(&[NONCE, REQUEST], SHSH),
+            Some(SigningFailure::Request)
+        );
+        assert_eq!(classify(&[NONCE], SHSH), None);
+        assert_eq!(classify(&[NONCE, "Received SHSH blobs"], &lost), None);
+        assert_eq!(classify(&[REQUEST], "disconnected"), None);
+    }
 
     #[test]
     fn step_names_have_fallback() {

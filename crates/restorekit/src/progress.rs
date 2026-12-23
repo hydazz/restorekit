@@ -61,12 +61,7 @@ pub enum Event {
         line: String,
     },
     /// Result of the encryption-key obliteration check after an erase restore.
-    /// `status` is one of `confirmed`, `failed`, `unconfirmed`, `not_applicable`;
-    /// `detail` carries the device log line that classified it, when any.
-    Obliteration {
-        status: String,
-        detail: String,
-    },
+    Obliteration(crate::Obliteration),
     /// The full checkpoint messages the device reported during the restore,
     /// captured for the history audit trail. `json` holds one compact-JSON plist
     /// per entry; `raw` holds the exact plist as XML (lossless). Emitted once

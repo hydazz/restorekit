@@ -272,10 +272,13 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
         &mut |event| {
             timer.event(&event);
             match &event {
-                Event::Obliteration { status, detail } => {
-                    let strong = status == "confirmed" || status == "failed";
+                Event::Obliteration(verdict) => {
+                    let strong = verdict.evidence().is_some();
                     if wipe.is_none() || strong {
-                        wipe = Some((status.clone(), detail.clone()));
+                        wipe = Some((
+                            verdict.status().to_owned(),
+                            verdict.evidence().unwrap_or_default().to_owned(),
+                        ));
                     }
                 }
                 Event::Checkpoints { json, raw } => {
