@@ -389,6 +389,19 @@ extern "C" {
         key: *const c_char,
         value: *mut plist_t,
     ) -> c_int;
+    /// Takes ownership of the value.
+    pub fn lockdownd_set_value(
+        client: lockdownd_client_t,
+        domain: *const c_char,
+        key: *const c_char,
+        value: plist_t,
+    ) -> c_int;
+    pub fn lockdownd_start_service(
+        client: lockdownd_client_t,
+        name: *const c_char,
+        service: *mut *mut c_void,
+    ) -> c_int;
+    pub fn lockdownd_service_descriptor_free(service: *mut c_void) -> c_int;
     pub fn lockdownd_enter_recovery(client: lockdownd_client_t) -> c_int;
     /// Send a pair request. With a null `pair_record` it generates a new one,
     /// and on success saves it as this host's pair record for the device.
@@ -417,6 +430,7 @@ extern "C" {
     /// null, ahead of that variable. `enable` 0 goes back to the variable. Our
     /// patch to libusbmuxd (patches/libusbmuxd).
     pub fn libusbmuxd_set_thread_socket_address(enable: c_int, address: *const c_char);
+    pub fn plist_to_bin(node: plist_t, data: *mut *mut c_char, length: *mut u32) -> c_int;
     pub fn plist_from_memory(
         data: *const c_char,
         size: u32,
