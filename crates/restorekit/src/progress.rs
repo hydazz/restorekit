@@ -60,7 +60,10 @@ pub enum Event {
         level: i32,
         line: String,
     },
-    /// Result of the encryption-key obliteration check after an erase restore.
+    /// Emitted when the wipe verdict changes during an erase or obliterate
+    /// attempt. A failure supersedes an earlier confirmation. Without evidence
+    /// the attempt reports `Unconfirmed` only when the native call returns.
+    /// Installation can still fail after a confirmed wipe.
     Obliteration(crate::Obliteration),
     /// The full checkpoint messages the device reported during the restore,
     /// captured for the history audit trail. `json` holds one compact-JSON plist
