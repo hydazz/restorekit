@@ -38,9 +38,8 @@ pub enum Obliteration {
     /// The device reported the effaceable format failed. `evidence` is the log
     /// line. The old key may still be present — treat the wipe as unproven.
     Failed { evidence: String },
-    /// The erase restore itself succeeded but no obliteration signal appeared in
-    /// the device log. The signal may simply not cross to the host on this
-    /// model/OS; re-run with `--verbose` to inspect the full device log.
+    /// The attempt ended without a wipe signal in the device log. Some
+    /// models or OS versions may not send one to the host.
     Unconfirmed,
 }
 
@@ -63,6 +62,48 @@ impl Obliteration {
             }
             _ => None,
         }
+    }
+
+    // Only the first confirmation and first failure can change the verdict.
+    // A failure always wins, even if another confirmation follows.
+    fn observe(&mut self, line: &str) -> Option<Self> {
+        if matches!(self, Self::NotApplicable | Self::Failed { .. }) {
+            return None;
+        }
+        // idevicerestore delivers the entire previous restore log in one callback.
+        // Only a standalone message can attest to the current wipe.
+        if line.contains(['\r', '\n']) {
+            return None;
+        }
+        // idevicerestore logs a signed result for completed checkpoints only.
+        let failed = if let Some(checkpoint) = line.strip_prefix("Checkpoint completed id: ") {
+            let (_, result) = checkpoint.split_once(" (format_effaceable_storage) result=")?;
+            result.parse::<i64>().ok()? != 0
+        } else {
+            // Keep the textual fallback for devices that forward restored_update's report.
+            let text = line.to_ascii_lowercase();
+            if text.contains("failed to format effaceable storage")
+                || text.contains("error formatting effaceable storage")
+            {
+                true
+            } else if text.contains("effaceable storage formatted successfully") {
+                false
+            } else {
+                return None;
+            }
+        };
+        *self = if failed {
+            Self::Failed {
+                evidence: line.into(),
+            }
+        } else if matches!(self, Self::Unconfirmed) {
+            Self::Confirmed {
+                evidence: line.into(),
+            }
+        } else {
+            return None;
+        };
+        Some(self.clone())
     }
 }
 
@@ -161,71 +202,6 @@ pub enum PostRestoreAction {
     Reboot,
     /// Power off.
     Shutdown,
-}
-
-/// Accumulates obliteration signals seen in the restore log stream. Failure
-/// dominates success; the first line of each kind is kept as evidence.
-#[derive(Default)]
-struct ObliterationScan {
-    confirmed: Option<String>,
-    failed: Option<String>,
-}
-
-impl ObliterationScan {
-    fn observe(&mut self, line: &str) {
-        // idevicerestore delivers the entire previous restore log in one callback.
-        // Only a standalone message can attest to the current wipe.
-        if line.contains(['\r', '\n']) {
-            return;
-        }
-        // Primary signal, verified on a real M1 (MacBookPro17,1) erase restore:
-        // the device forwards its effaceable-media-key wipe to the host as a
-        // restore checkpoint, e.g.
-        //   Checkpoint completed id: 0x61F (format_effaceable_storage) result=0
-        // `result=0` is success; any non-zero code is a failed wipe. The
-        // "started" line has no `result=` and is ignored. This crosses the USB
-        // link; `restored_update`'s on-device syslog string does not.
-        if let Some(checkpoint) = line.strip_prefix("Checkpoint completed id: ") {
-            if let Some(code) = checkpoint
-                .split_once(" (format_effaceable_storage) result=")
-                .and_then(|(_, result)| result.parse::<i64>().ok())
-            {
-                if code == 0 {
-                    self.confirmed.get_or_insert_with(|| line.to_string());
-                } else {
-                    self.failed.get_or_insert_with(|| line.to_string());
-                }
-            }
-            return;
-        }
-        // Fallback: `restored_update`'s textual report, in case some model/OS
-        // surfaces it to the host instead of (or before) the checkpoint.
-        const FAIL: &[&str] = &[
-            "failed to format effaceable storage",
-            "error formatting effaceable storage",
-        ];
-        const OK: &[&str] = &["effaceable storage formatted successfully"];
-        let l = line.to_ascii_lowercase();
-        if self.failed.is_none() && FAIL.iter().any(|m| l.contains(m)) {
-            self.failed = Some(line.to_string());
-        } else if self.confirmed.is_none() && OK.iter().any(|m| l.contains(m)) {
-            self.confirmed = Some(line.to_string());
-        }
-    }
-
-    fn result(&self) -> Obliteration {
-        if let Some(e) = &self.failed {
-            Obliteration::Failed {
-                evidence: e.clone(),
-            }
-        } else if let Some(e) = &self.confirmed {
-            Obliteration::Confirmed {
-                evidence: e.clone(),
-            }
-        } else {
-            Obliteration::Unconfirmed
-        }
-    }
 }
 
 /// The `RestoreStep` of the filesystem streaming to the device: progress 0
@@ -664,6 +640,61 @@ fn failure(
     }
 }
 
+/// Stream the current attempt's evidence while the native call is running.
+/// A restore can stall or fail long after the device destroys its media key.
+fn capture_restore_log(
+    mode: Mode,
+    tx: &std::sync::mpsc::Sender<Event>,
+    start: impl FnOnce() -> i32,
+) -> (i32, Obliteration) {
+    struct RestoreLog {
+        wipe: Obliteration,
+        json: Vec<String>,
+        raw: Vec<String>,
+    }
+
+    let log = Arc::new(Mutex::new(RestoreLog {
+        wipe: match mode {
+            Mode::Revive => Obliteration::NotApplicable,
+            Mode::Erase | Mode::Obliterate => Obliteration::Unconfirmed,
+        },
+        json: Vec::new(),
+        raw: Vec::new(),
+    }));
+    let sink = Arc::clone(&log);
+    let tx_log = tx.clone();
+    sys::set_log_sink(Some(Box::new(move |level, line| {
+        let mut log = sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(verdict) = log.wipe.observe(line) {
+            let _ = tx_log.send(Event::Obliteration(verdict));
+        }
+        // Keep patch 0004's full checkpoint plists outside the evictable log buffer.
+        if let Some((_, json)) = line.split_once("CHECKPOINT_JSON ") {
+            log.json.push(json.to_string());
+        } else if let Some((_, raw)) = line.split_once("CHECKPOINT_RAW ") {
+            log.raw.push(raw.to_string());
+        }
+        let _ = tx_log.send(Event::LogLine {
+            level,
+            line: line.to_string(),
+        });
+    })));
+    let rc = start();
+    sys::set_log_sink(None);
+
+    let RestoreLog { wipe, json, raw } = Arc::into_inner(log)
+        .expect("log sink has been cleared")
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    if wipe == Obliteration::Unconfirmed {
+        let _ = tx.send(Event::Obliteration(Obliteration::Unconfirmed));
+    }
+    if !json.is_empty() || !raw.is_empty() {
+        let _ = tx.send(Event::Checkpoints { json, raw });
+    }
+    (rc, wipe)
+}
+
 /// One full pass of the restore: spawn the worker, pump progress, join.
 fn run_once(
     ipsw: &Path,
@@ -766,69 +797,8 @@ fn run_once(
                         &tx as *const std::sync::mpsc::Sender<Event> as *mut c_void,
                     );
 
-                    // Stream each log line as an event for a live log window, and
-                    // scan it for the device's effaceable-obliteration signals. The
-                    // sink is cleared before the worker's own sender drops, so the
-                    // caller's `rx` loop still terminates.
-                    let tx_log = tx.clone();
-                    let scan = Arc::new(Mutex::new(ObliterationScan::default()));
-                    let scan_sink = Arc::clone(&scan);
-                    // Full checkpoint messages the device reports, captured for the
-                    // history audit trail (emitted by idevicerestore patch 0004):
-                    // `CHECKPOINT_JSON <compact json>` and `CHECKPOINT_RAW <xml>`
-                    // (the exact, lossless plist). Kept out of the evictable sys
-                    // capture buffer so none are lost to log volume.
-                    let ckpt_json = Arc::new(Mutex::new(Vec::<String>::new()));
-                    let ckpt_raw = Arc::new(Mutex::new(Vec::<String>::new()));
-                    let ckpt_json_sink = Arc::clone(&ckpt_json);
-                    let ckpt_raw_sink = Arc::clone(&ckpt_raw);
-                    sys::set_log_sink(Some(Box::new(move |level, line| {
-                        scan_sink
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .observe(line);
-                        if let Some(pos) = line.find("CHECKPOINT_JSON ") {
-                            ckpt_json_sink
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(line[pos + "CHECKPOINT_JSON ".len()..].to_string());
-                        } else if let Some(pos) = line.find("CHECKPOINT_RAW ") {
-                            ckpt_raw_sink
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push(line[pos + "CHECKPOINT_RAW ".len()..].to_string());
-                        }
-                        let _ = tx_log.send(Event::LogLine {
-                            level,
-                            line: line.to_string(),
-                        });
-                    })));
-                    let rc = sys::idevicerestore_start(client);
-                    sys::set_log_sink(None);
-                    let obliteration = match mode {
-                        Mode::Revive => Obliteration::NotApplicable,
-                        Mode::Erase | Mode::Obliterate => {
-                            scan.lock().unwrap_or_else(|e| e.into_inner()).result()
-                        }
-                    };
-                    // Report the wipe verdict for BOTH outcomes: an erase can
-                    // destroy the media key early and still fail later (e.g. the
-                    // OS-image upload drops), and a refurb audit must capture
-                    // that the key is gone regardless. Skip the noise event for a
-                    // revive, which never obliterates.
-                    if !matches!(obliteration, Obliteration::NotApplicable) {
-                        let _ = tx.send(Event::Obliteration(obliteration.clone()));
-                    }
-                    // Hand off the full checkpoint messages (device self-reported;
-                    // not Apple-signed) for the history record, on success or
-                    // failure alike.
-                    let json =
-                        std::mem::take(&mut *ckpt_json.lock().unwrap_or_else(|e| e.into_inner()));
-                    let raw =
-                        std::mem::take(&mut *ckpt_raw.lock().unwrap_or_else(|e| e.into_inner()));
-                    if !json.is_empty() || !raw.is_empty() {
-                        let _ = tx.send(Event::Checkpoints { json, raw });
-                    }
+                    let (rc, obliteration) =
+                        capture_restore_log(mode, &tx, || sys::idevicerestore_start(client));
                     if rc == 0 {
                         Ok(obliteration)
                     } else {
@@ -945,37 +915,96 @@ mod tests {
         assert_eq!(lowercase_first(""), "");
     }
 
+    const WIPE: &str = "Checkpoint completed id: 0x61F (format_effaceable_storage) result=0";
+    const FAILED_WIPE: &str =
+        "Checkpoint completed id: 0x61F (format_effaceable_storage) result=-7";
+
+    // Feed whole native callbacks and drain the worker channel before returning
+    // from the simulated restore, then check what arrived after it returned.
+    fn replay_wipe(
+        mode: Mode,
+        messages: &[&str],
+    ) -> (Vec<Obliteration>, Vec<Obliteration>, Obliteration) {
+        let _guard = RESTORE_LOCK.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wipes = || {
+            rx.try_iter()
+                .filter_map(|event| match event {
+                    Event::Obliteration(verdict) => Some(verdict),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut observed = Vec::new();
+        let (rc, verdict) = capture_restore_log(mode, &tx, || {
+            for line in messages {
+                let message = CString::new(*line).unwrap();
+                unsafe { sys::restorekit_log_capture(sys::LL_VERBOSE, message.as_ptr()) };
+            }
+            observed = wipes();
+            -11
+        });
+        assert_eq!(rc, -11);
+        (observed, wipes(), verdict)
+    }
+
     #[test]
     fn prior_restore_logs_cannot_supply_erase_evidence() {
-        let mut scan = ObliterationScan::default();
-        scan.observe(
-            "Previous Restore Log Received:\n\
-             unrelated operation: result=0\n\
-             CHECKPOINT BEGIN: RESTORED:[0x061F] format_effaceable_storage",
-        );
-        assert_eq!(scan.result(), Obliteration::Unconfirmed);
-        scan.observe("Previous Restore Log Received:\nfailed to format effaceable storage");
-        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+        let previous = "Previous Restore Log Received:\n\
+                        unrelated operation: result=0\n\
+                        CHECKPOINT BEGIN: RESTORED:[0x061F] format_effaceable_storage\n\
+                        failed to format effaceable storage";
+        let started = "Checkpoint started   id: 0x61F (format_effaceable_storage)";
+        let (live, at_return, verdict) = replay_wipe(Mode::Erase, &[previous, started]);
+        assert!(live.is_empty());
+        assert_eq!(at_return, [Obliteration::Unconfirmed]);
+        assert_eq!(verdict, Obliteration::Unconfirmed);
 
-        let current = "Checkpoint completed id: 0x61F (format_effaceable_storage) result=0";
-        scan.observe(current);
+        let (live, at_return, verdict) = replay_wipe(Mode::Erase, &[previous, WIPE]);
         assert_eq!(
-            scan.result(),
+            verdict,
             Obliteration::Confirmed {
-                evidence: current.into()
+                evidence: WIPE.into()
             }
         );
+        assert_eq!(live, [verdict]);
+        assert!(at_return.is_empty());
+    }
+
+    #[test]
+    fn wipe_changes_arrive_before_native_return_and_failure_wins() {
+        let confirmed = Obliteration::Confirmed {
+            evidence: WIPE.into(),
+        };
+        let failed = Obliteration::Failed {
+            evidence: FAILED_WIPE.into(),
+        };
+        let lines = [
+            WIPE,
+            "effaceable storage formatted successfully",
+            FAILED_WIPE,
+            WIPE,
+            "failed to format effaceable storage",
+        ];
+        let (live, at_return, verdict) = replay_wipe(Mode::Obliterate, &lines);
+        assert_eq!(verdict, failed);
+        assert_eq!(live, [confirmed, failed]);
+        assert!(at_return.is_empty());
+
+        let (live, at_return, verdict) = replay_wipe(Mode::Revive, &lines);
+        assert!(live.is_empty() && at_return.is_empty());
+        assert_eq!(verdict, Obliteration::NotApplicable);
     }
 
     #[test]
     fn a_wipe_needs_its_own_completed_checkpoint_result() {
-        let mut scan = ObliterationScan::default();
+        let mut scan = Obliteration::Unconfirmed;
         scan.observe("Checkpoint started   id: 0x61F (format_effaceable_storage) result=0");
         scan.observe("Checkpoint completed id: 0x123 (other) result=0: format_effaceable_storage");
         scan.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=unknown");
-        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+        assert_eq!(scan, Obliteration::Unconfirmed);
         scan.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=-1");
-        assert!(matches!(scan.result(), Obliteration::Failed { .. }));
+        assert!(matches!(scan, Obliteration::Failed { .. }));
     }
 
     #[test]
@@ -983,29 +1012,29 @@ mod tests {
         // The real host-visible signal (verified on an M1 erase restore): a
         // restore checkpoint with a result code. The "started" line is not a
         // verdict; only the "completed … result=" line is.
-        let mut s = ObliterationScan::default();
+        let mut s = Obliteration::Unconfirmed;
         s.observe("Checkpoint started   id: 0x61F (format_effaceable_storage)");
-        assert_eq!(s.result(), Obliteration::Unconfirmed);
+        assert_eq!(s, Obliteration::Unconfirmed);
         s.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=0");
-        assert!(matches!(s.result(), Obliteration::Confirmed { .. }));
+        assert!(matches!(s, Obliteration::Confirmed { .. }));
 
         // A non-zero checkpoint result is a failed wipe.
-        let mut s = ObliterationScan::default();
+        let mut s = Obliteration::Unconfirmed;
         s.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=5");
-        assert!(matches!(s.result(), Obliteration::Failed { .. }));
+        assert!(matches!(s, Obliteration::Failed { .. }));
 
         // Unrelated lines and the ambiguous "nothing to do" leave it unconfirmed.
-        let mut s = ObliterationScan::default();
+        let mut s = Obliteration::Unconfirmed;
         s.observe("preparing NAND");
         s.observe("restored_update: effaceable storage is formatted, nothing to do");
-        assert_eq!(s.result(), Obliteration::Unconfirmed);
+        assert_eq!(s, Obliteration::Unconfirmed);
 
         // Textual fallback still works; failure dominates a prior success.
-        let mut s = ObliterationScan::default();
+        let mut s = Obliteration::Unconfirmed;
         s.observe("effaceable storage formatted successfully");
-        assert!(matches!(s.result(), Obliteration::Confirmed { .. }));
+        assert!(matches!(s, Obliteration::Confirmed { .. }));
         s.observe("failed to format effaceable storage");
-        assert!(matches!(s.result(), Obliteration::Failed { .. }));
+        assert!(matches!(s, Obliteration::Failed { .. }));
     }
 
     #[test]
